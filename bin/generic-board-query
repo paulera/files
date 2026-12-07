@@ -1,0 +1,87 @@
+#!/bin/bash
+
+shopt -s extglob
+
+BOARD=$( echo $(basename $0) | tr '[:lower:]' '[:upper:]' )
+
+usage() {
+cat <<EOF
+Usage: $(basename $0) [task number] [options]
+Display information about a ticket in the CLI or open it in the browser
+
+Options:
+    
+    task number:
+        The numeric value of a task in this board
+    
+    -o, --open, -b, --browse, --browser:
+        opens that ticket in the browser
+
+    -j, --jql:
+        Performs a search in the board ${BOARD}
+
+    --help:
+        Displays this help message
+
+
+If all options are ommited, opens the board in your browser.
+EOF
+}
+
+fields="key, issuetype, summary(30), status, assignee(12), reporter(12)"
+
+TASK=""
+TARGET="CLI"
+JQL=""
+
+while [[ $# -gt 0 ]];do
+    case "$1" in
+        +([A-Za-z])-+([0-9])|+([0-9]) ) 
+            TASK="${1##*-}"
+            shift
+            ;;
+        -b|--browse|--browser|-o|--open)
+            TARGET="BROWSER"
+            shift
+            ;;
+        -j|--jql)
+            shift
+            JQL=$1
+            shift
+            ;;
+        --help)
+            shift
+            usage
+            exit 0
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+
+if [ ! -z "$TASK" ]; then
+    if [ "$TARGET" == "BROWSER" ]; then
+        open "${JIRA_URL}/browse/${BOARD}-${TASK}"
+        exit 0;
+    elif [ "$TARGET" == "CLI" ]; then
+        jql "Project = $(basename $0) AND key = $(basename $0)-$TASK" -f "${fields}" $*
+        exit 0;
+    fi
+    exit 0;
+fi
+
+if [ ! -z "$JQL" ]; then
+    if [ "$TARGET" == "BROWSER" ]; then
+        open "${JIRA_URL}/issues/?jql=Project = ${BOARD} AND ${JQL}"
+        exit 0;
+    elif [ "$TARGET" == "CLI" ]; then
+        jql "Project = $BOARD AND $JQL" -f "${fields}" $*
+        exit 0;
+    fi
+    exit 0;
+fi
+
+# no task or JQL defined, just open the board in the browser
+open "${JIRA_URL}/browse/${BOARD}" 
+exit 0;
