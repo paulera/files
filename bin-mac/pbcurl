@@ -1,0 +1,11 @@
+#!/bin/bash
+
+if [ "$1" == "--help" ]; then
+    printf "\nThe command ${cPurple}pbcurl${c0} will pass the contents of the\n"
+    printf "clipboard through ${cPurple}curlfmt${c0} with the provided params\n"
+    printf "and send the result straight back to the clipboard.\n\n"
+    curlfmt --help
+    exit 0
+fi
+
+pbpaste | curlfmt $* | pbcopy

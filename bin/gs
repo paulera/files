@@ -2,40 +2,68 @@
 
 # TODO: this script's loop can be improved a lot
 
-if [ -z $1 ]; then
-    printf "" > /tmp/files_that
-fi
+git_sorted_status() {
+    git status -s | awk '{
+        xy = substr($0, 1, 2)
+        x = substr(xy, 1, 1)
+        y = substr(xy, 2, 1)
+
+        if (xy == "??") { group = 3; st = "?" }
+        else if (x != " ") { group = 1; st = x }
+        else { group = 2; st = y }
+
+        rank = (st == "A") ? 1 : (st == "M") ? 2 : (st == "D") ? 3 : 4
+        printf "%d\t%d\t%s\n", group, rank, $0
+    }' | sort -t$'\t' -k1,1n -k2,2n -k3.4 | cut -f3-
+}
+
 
 i=0
-while read -r l; do
-	((++i))
-    filename=$(echo $l | sed 's/^ *. *//')
+while IFS= read -r line ; do
+    ((i++))
+    x=${line:0:1}
+    y=${line:1:1}
+    file=${line:3}
 
-	if [ -z $1 ]; then
-        
-        echo $filename >> /tmp/files_that
-    
-        type=$(echo $l | sed 's/^ *//' | awk '{ print $1; }')
-        if [ "$type" == "D" ]; then
-            echo -ne "${cRed}"
-        #elif [ "$type" == "M" ]; then
-        #    echo -ne "${c0}"
-        elif [ "$type" == "??" ]; then
-            echo -ne ${cGreen}
-        fi
-	    echo -e "    ${i}\t${l}"
-	    echo -ne ${c0}
-	elif [ "$1" == "$i" ]; then
-        if [ "$2" == "vim" ] || [ "$2" == "v" ] || [ "$2" == "edit" ] || [ "$2" == "ed" ]; then
-            # [ $# -eq 0 ] && set -- -; try if it fails for root
-            < /dev/tty vim -R $filename;
-            exit
-        elif [ "$2" == "file" ] || [ "$2" == "f" ] || [ "$2" == "?" ] || [ "$2" == "where" ]; then
-            echo $filename
-            exit
-        fi
-		git diff $filename
-		exit
-	fi
-done < <(git status -s);
-echo
+    if [[ "$x$y" == "??" ]]; then
+        # unknown to git
+        state="?"
+        staged=0
+    elif [[ "$x" == " " ]]; then
+        # not staged (starts with space)
+        state="$y"
+        staged=0
+    else
+        #staged (starts with the state)
+        state="$x"
+        staged=1
+    fi
+
+    if [[ "$staged" == "1" ]]; then
+        printf "${cCyan}%2s --> ${c0}" "${i}"
+    else
+        printf "${cDGrey}%2s     ${c0}" "${i}"
+    fi
+
+    if [[ "$state" == "M" ]]; then
+        # modified
+        state="M"
+        printf "${cYellow}"
+    elif [[ "$state" == "D" ]]; then
+        # deleted
+        state="D"
+        printf "${cRed}"
+    elif [[ "$state" == "A" ]]; then
+        # added
+        state="A"
+        printf "${cGreen}"
+    elif [[ "$state" == "?" ]]; then
+        # unknow to git
+        state="?"
+        printf "${cGray}"
+    fi
+
+    printf "%s  %s"  "$state" "$file"
+    printf "${c0}\n"
+
+done < <(git_sorted_status);

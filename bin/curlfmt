@@ -1,0 +1,323 @@
+#!/usr/bin/env python3
+"""
+curlfmt - turn a browser "Copy as cURL" command into a readable, editable one.
+
+    pbpaste | curlfmt [options]
+
+Reads a curl command on stdin and writes a bash command to stdout:
+one parameter per line, query string exploded into --data-urlencode
+lines, values form-decoded so they are readable and hand-editable.
+
+Values that would not survive the decode/re-encode round trip are
+emitted verbatim with plain -d instead, so they stay byte-identical.
+
+Made by Claude AI
+"""
+
+import argparse
+import codecs
+import re
+import shlex
+import sys
+from urllib.parse import quote, unquote_plus, urlsplit, urlunsplit
+
+# --------------------------------------------------------------------------
+# Configuration
+# --------------------------------------------------------------------------
+
+# Headers dropped by --clean. Edit to taste.
+NOISY_HEADERS = {
+    "accept",
+    "accept-encoding",
+    "accept-language",
+    "cache-control",
+    "connection",
+    "dnt",
+    "pragma",
+    "priority",
+    "sec-gpc",
+    "upgrade-insecure-requests",
+}
+NOISY_PREFIXES = ("sec-fetch-", "sec-ch-")
+
+# curl's --data-urlencode leaves alnum plus these alone; so does Python's quote().
+DATA_FLAGS = {"-d", "--data", "--data-raw", "--data-ascii",
+              "--data-binary", "--data-urlencode"}
+
+# Flags that take a following value and are passed straight through.
+VALUE_FLAGS = {"-X", "--request", "-b", "--cookie", "-u", "--user",
+               "-A", "--user-agent", "-e", "--referer", "-x", "--proxy",
+               "--proxy-user", "--connect-to", "--resolve", "--max-time",
+               "--connect-timeout", "--retry", "--cert", "--key", "--cacert",
+               "-o", "--output", "--interface", "--limit-rate"}
+
+# Names that suggest a value where a literal '+' matters (signatures, tokens).
+SUSPICIOUS_NAME = re.compile(
+    r"sig|signat|token|hash|hmac|key|auth|nonce|salt|cipher|jwt|payload|digest",
+    re.I,
+)
+BASE64ISH = re.compile(r"[A-Za-z0-9+/]{20,}={0,2}$")
+
+
+def looks_base64(s):
+    return bool(BASE64ISH.match(s)) and any(c.isdigit() for c in s) \
+        and any(c.isupper() for c in s) and any(c.islower() for c in s)
+
+# --------------------------------------------------------------------------
+# Helpers
+# --------------------------------------------------------------------------
+
+
+def sq(s):
+    """Single-quote for bash, escaping embedded apostrophes."""
+    return "'" + s.replace("'", "'\\''") + "'"
+
+
+def curl_escape(s):
+    """Match what curl's --data-urlencode produces for a value."""
+    return quote(s, safe="", encoding="utf-8")
+
+
+def normalize_escapes(s):
+    """Uppercase percent-escapes so comparisons are case-insensitive."""
+    return re.sub(r"%([0-9a-fA-F]{2})", lambda m: "%" + m.group(1).upper(), s)
+
+
+def ansi_c_unquote(text):
+    """Rewrite bash $'...' literals (Chrome emits these) as plain quoted text."""
+    def repl(m):
+        try:
+            decoded = codecs.decode(m.group(1), "unicode_escape")
+        except Exception:
+            return m.group(0)
+        return shlex.quote(decoded)
+
+    return re.sub(r"\$'((?:[^'\\]|\\.)*)'", repl, text)
+
+
+def split_pairs(qs):
+    """Split a query string into raw (name, value, had_equals) triples."""
+    pairs = []
+    for chunk in qs.split("&"):
+        if not chunk:
+            continue
+        name, sep, value = chunk.partition("=")
+        pairs.append((name, value, sep == "="))
+    return pairs
+
+
+class Pair:
+    """One query parameter, tracking both its raw and decoded forms."""
+
+    def __init__(self, raw_name, raw_value, had_equals=True):
+        self.raw_name = raw_name
+        self.raw_value = raw_value
+        self.had_equals = had_equals
+        self.name = unquote_plus(raw_name)
+        self.value = unquote_plus(raw_value)
+        self.verbatim = False
+        self.reason = None
+
+    @classmethod
+    def from_decoded(cls, name, value):
+        p = cls(curl_escape(name), curl_escape(value))
+        p.name, p.value = name, value
+        return p
+
+    def set_value(self, value):
+        self.value = value
+        self.raw_value = curl_escape(value)
+        self.verbatim = False
+        self.reason = None
+
+    def check(self, forced_raw):
+        """Decide whether this pair can be safely emitted in decoded form."""
+        if self.name in forced_raw:
+            self.verbatim, self.reason = True, "forced by --raw"
+            return
+        # The name is sent as-is by --data-urlencode, so it must be inert.
+        if any(c in self.name for c in "&=#%+?") or not self.name.isprintable() \
+                or any(ord(c) > 126 or c.isspace() for c in self.name):
+            self.verbatim, self.reason = True, "name contains reserved characters"
+            return
+        # Control characters would wreck the line layout on output.
+        if any(ord(c) < 0x20 or ord(c) == 0x7F for c in self.value):
+            self.verbatim, self.reason = True, "value contains control characters"
+            return
+        # A '+' in something that looks like a signature is probably literal,
+        # and form-decoding it to a space would corrupt the value.
+        if "+" in self.raw_value and (
+            SUSPICIOUS_NAME.search(self.name) or looks_base64(self.raw_value)
+        ):
+            self.verbatim, self.reason = True, "'+' may be literal, not a space"
+            return
+        # Round trip: does re-encoding reproduce the bytes the browser sent?
+        original = normalize_escapes(self.raw_value).replace("+", "%20")
+        if curl_escape(self.value) != original:
+            self.verbatim, self.reason = True, "does not survive re-encoding"
+
+    def line(self, encode_names=False):
+        if self.verbatim:
+            return "-d " + sq("%s=%s" % (self.raw_name, self.raw_value))
+        # curl sends the name as-is and only encodes the value.
+        name = curl_escape(self.name) if encode_names else self.name
+        tail = "=" + self.value if self.had_equals else ""
+        return "--data-urlencode " + sq(name + tail)
+
+
+# --------------------------------------------------------------------------
+# Parsing
+# --------------------------------------------------------------------------
+
+
+def parse_curl(tokens):
+    url, headers, data, passthrough = None, [], [], []
+    had_silent = False
+    i = 1 if tokens and tokens[0] == "curl" else 0
+    while i < len(tokens):
+        t = tokens[i]
+        nxt = tokens[i + 1] if i + 1 < len(tokens) else None
+        if t in DATA_FLAGS and nxt is not None:
+            data.append((t, nxt)); i += 2
+        elif t in ("-H", "--header") and nxt is not None:
+            headers.append(nxt); i += 2
+        elif t == "--url" and nxt is not None:
+            url = nxt; i += 2
+        elif t in VALUE_FLAGS and nxt is not None:
+            passthrough.append((t, nxt)); i += 2
+        elif t in ("-s", "--silent"):
+            had_silent = True; i += 1
+        elif t in ("-G", "--get"):
+            i += 1
+        elif t.startswith("-") and t != "-":
+            passthrough.append((t, None)); i += 1
+        else:
+            if url is None:
+                url = t
+            i += 1
+    return url, headers, data, passthrough, had_silent
+
+
+def header_name(h):
+    return h.split(":", 1)[0].strip().lower()
+
+
+def is_noisy(h):
+    n = header_name(h)
+    return n in NOISY_HEADERS or n.startswith(NOISY_PREFIXES)
+
+
+def looks_like_json(s):
+    s = s.strip()
+    return s.startswith(("{", "[")) and s.endswith(("}", "]"))
+
+
+# --------------------------------------------------------------------------
+# Main
+# --------------------------------------------------------------------------
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        prog="curlfmt",
+        description="Reformat a browser 'Copy as cURL' command for humans.",
+    )
+    ap.add_argument("-c", "--clean", action="store_true",
+                    help="drop noisy browser headers")
+    ap.add_argument("--host", metavar="HOST[:PORT]",
+                    help="replace the host (and port)")
+    ap.add_argument("--scheme", choices=("http", "https"),
+                    help="replace the scheme")
+    ap.add_argument("-p", "--param", action="append", default=[],
+                    metavar="NAME=VALUE",
+                    help="set a parameter (adds it if absent); repeatable")
+    ap.add_argument("--rm", action="append", default=[], metavar="NAME",
+                    help="remove a parameter; repeatable")
+    ap.add_argument("--raw", action="append", default=[], metavar="NAME",
+                    help="keep a parameter percent-encoded; repeatable")
+    ap.add_argument("--encode-names", action="store_true",
+                    help="percent-encode parameter names too (byte-identical "
+                         "to the browser, but less readable)")
+    ap.add_argument("--no-silent", action="store_true",
+                    help="do not append --silent")
+    args = ap.parse_args()
+
+    text = sys.stdin.read()
+    if not text.strip():
+        sys.exit("curlfmt: nothing on stdin")
+    try:
+        tokens = shlex.split(ansi_c_unquote(text))
+    except ValueError as e:
+        sys.exit("curlfmt: could not parse input (%s)" % e)
+
+    url, headers, data, passthrough, had_silent = parse_curl(tokens)
+    if not url:
+        sys.exit("curlfmt: no URL found in input")
+
+    parts = urlsplit(url)
+    if args.scheme:
+        parts = parts._replace(scheme=args.scheme)
+    if args.host:
+        parts = parts._replace(netloc=args.host)
+
+    # Where do the parameters come from: the query string, or a form body?
+    body_raw = None
+    if data:
+        joined = "&".join(v for _, v in data)
+        ct = next((h.split(":", 1)[1].strip()
+                   for h in headers if header_name(h) == "content-type"), "")
+        if looks_like_json(joined) or "json" in ct.lower():
+            body_raw = joined
+            source_qs = ""
+        else:
+            source_qs = joined
+        base = urlunsplit(parts._replace(fragment=""))   # keep query inline
+    else:
+        source_qs = parts.query
+        base = urlunsplit(parts._replace(query="", fragment=""))
+
+    pairs = [Pair(n, v, eq) for n, v, eq in split_pairs(source_qs)]
+
+    # --rm / -p
+    if args.rm:
+        pairs = [p for p in pairs if p.name not in set(args.rm)]
+    for spec in args.param:
+        name, _, value = spec.partition("=")
+        matched = [p for p in pairs if p.name == name]
+        if matched:
+            for p in matched:
+                p.set_value(value)
+        else:
+            pairs.append(Pair.from_decoded(name, value))
+
+    forced_raw = set(args.raw)
+    for p in pairs:
+        p.check(forced_raw)
+        if p.verbatim and p.reason != "forced by --raw":
+            print("curlfmt: %s left encoded (%s)" % (p.name or p.raw_name, p.reason),
+                  file=sys.stderr)
+
+    if args.clean:
+        headers = [h for h in headers if not is_noisy(h)]
+
+    # Assemble
+    argv = []
+    if data:
+        argv.append("--url " + sq(base))
+    else:
+        argv.append("-G " + sq(base))
+    argv += [p.line(args.encode_names) for p in pairs]
+    if body_raw is not None:
+        argv.append("--data-raw " + sq(body_raw))
+    argv += ["-H " + sq(h) for h in headers]
+    for flag, value in passthrough:
+        argv.append(flag if value is None else flag + " " + sq(value))
+    if not args.no_silent and not had_silent:
+        argv.append("--silent")
+
+    print("curl \\")
+    print(" \\\n".join("  " + a for a in argv))
+
+
+if __name__ == "__main__":
+    main()
