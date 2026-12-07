@@ -17,6 +17,11 @@ git_sorted_status() {
     }' | sort -t$'\t' -k1,1n -k2,2n -k3.4 | cut -f3-
 }
 
+if [[ $1 =~ ^[0-9]+$ ]]; then
+    git_sorted_status | sed -n "${1}p" | cut -c4-
+    exit
+fi
+
 
 i=0
 while IFS= read -r line ; do

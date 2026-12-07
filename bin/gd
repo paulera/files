@@ -1,0 +1,52 @@
+#!/bin/bash
+
+# TODO: this script's loop can be improved a lot
+
+git_sorted_status() {
+    git status -s | awk '{
+        xy = substr($0, 1, 2)
+        x = substr(xy, 1, 1)
+        y = substr(xy, 2, 1)
+
+        if (xy == "??") { group = 3; st = "?" }
+        else if (x != " ") { group = 1; st = x }
+        else { group = 2; st = y }
+
+        rank = (st == "A") ? 1 : (st == "M") ? 2 : (st == "D") ? 3 : 4
+        printf "%d\t%d\t%s\n", group, rank, $0
+    }' | sort -t$'\t' -k1,1n -k2,2n -k3.4 | cut -f3-
+}
+
+files=()
+while IFS= read -r line; do
+    files+=("${line:3}")
+done < <(git_sorted_status)
+
+git_opts=(
+    -c color.diff.meta="white blue bold"
+    -c color.diff.frag="magenta bold"
+    -c color.diff.old="red bold"
+    -c color.diff.new="green bold"
+    -c color.diff.context="brightblack"
+    -c color.diff-highlight.oldHighlight="brightwhite 88"
+    -c color.diff-highlight.newHighlight="brightwhite 28"
+)
+
+diff_opts=(
+    --color=always
+)
+
+echo
+for option in $@; do
+    if [ -f "$option" ]; then
+        file="$option"
+    else
+        file="${files[option - 1]}"
+    fi
+    git "${git_opts[@]}" diff "${diff_opts[@]}" HEAD -- "$file" |
+        GIT_CONFIG_COUNT=2 \
+        GIT_CONFIG_KEY_0=color.diff-highlight.oldHighlight GIT_CONFIG_VALUE_0="brightwhite 52" \
+        GIT_CONFIG_KEY_1=color.diff-highlight.newHighlight GIT_CONFIG_VALUE_1="brightwhite 22" \
+        diff-highlight
+    echo
+done

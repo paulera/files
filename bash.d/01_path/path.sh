@@ -3,10 +3,10 @@
 
 # FILES repo soft binaries
 # TODO: do I really need soft binaries?
-export PATH="$FILESROOT/soft/bin:$PATH:"
+export PATH="$FILESROOT/soft/bin:$PATH"
 
 # FILES scripts
-export PATH="$FILESROOT/bin:$PATH:"
+export PATH="$FILESROOT/bin:$PATH"
 
 # User bin folder at ~/bin
-export PATH="$HOME/bin:$PATH:"
+export PATH="$HOME/bin:$PATH"

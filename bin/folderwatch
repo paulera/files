@@ -1,0 +1,3 @@
+#!/bin/bash
+
+TERM=screen watch --color --interval 1 --no-title "ls -lhF --group-directories-first --time-style=long-iso -N --color=always $*"

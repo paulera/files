@@ -8,6 +8,20 @@
 
 set -euo pipefail
 
+# Associative arrays need bash 4+; macOS still ships 3.2 as /bin/bash.
+if [[ -z "${BASH_VERSINFO[0]:-}" ]] || (( BASH_VERSINFO[0] < 4 )); then
+  echo "sysreport: needs bash 4+ (got ${BASH_VERSION:-unknown})." >&2
+  echo "           install a modern bash (e.g. 'brew install bash') and make sure" >&2
+  echo "           it comes before /bin/bash in PATH." >&2
+  exit 1
+fi
+
+# Homebrew's coreutils/findutils can shadow the BSD tools we need specific
+# flags from (GNU stat reads -f as "filesystem", GNU df prints other columns),
+# so pin the ones whose output we parse.
+STAT_BIN="/usr/bin/stat"
+DF_BIN="/bin/df"
+
 # ---------------------------------------------------------------------------
 # Argument parsing
 # ---------------------------------------------------------------------------
@@ -15,12 +29,26 @@ SECTION=""
 FILENAME=""
 SPLIT_OUTPUT=false
 
+_usage() {
+  cat <<'EOF'
+Usage: sysreport [--section SECTION] [--filename NAME] [--split-output]
+
+  --section SECTION  collect only one section (default: all)
+  --filename NAME    write to NAME.yaml instead of stdout
+  --split-output     one file per section (requires --filename)
+  --list-sections    print the available section names
+  -h, --help         this message
+EOF
+}
+
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --section)      SECTION="$2";   shift 2 ;;
-    --filename)     FILENAME="$2";  shift 2 ;;
+    --section)      SECTION="${2:-}";  shift 2 ;;
+    --filename)     FILENAME="${2:-}"; shift 2 ;;
     --split-output) SPLIT_OUTPUT=true; shift ;;
-    *) echo "Unknown option: $1" >&2; exit 1 ;;
+    --list-sections) LIST_SECTIONS=true; shift ;;
+    -h|--help)      _usage; exit 0 ;;
+    *) echo "Unknown option: $1" >&2; _usage >&2; exit 1 ;;
   esac
 done
 
@@ -42,7 +70,10 @@ _section_file() {
   echo "${base}.${section}.yaml"
 }
 
-# Accumulate section output; flush to correct destination at end
+# Accumulate section output; flush to correct destination at end.
+# NOTE: _emit mutates shell state, so it must never be called from inside a
+# subshell (`cmd | while read ...`) - the appends would be thrown away. Every
+# loop below therefore feeds `while ... done < <(cmd)` instead.
 declare -A SECTION_CONTENT
 
 _emit() {
@@ -66,34 +97,166 @@ _sanitize_serial() {
 }
 
 _yaml_str() {
-  # Escape a string for safe YAML inline value
+  # Escape a string for safe YAML inline value. Values arriving here come from
+  # arbitrary command output, so flatten anything that would break a
+  # single-line scalar (newlines, tabs, terminal escapes).
   local v="$1"
+  v="${v//$'\n'/ }"
+  v="${v//$'\r'/ }"
+  v="${v//$'\t'/ }"
+  if [[ "$v" == *$'\033'* ]]; then
+    v=$(printf '%s' "$v" | LC_ALL=C sed $'s/\033\\[[0-9;?]*[a-zA-Z]//g' \
+          | LC_ALL=C tr -d '\000-\037\177')
+  fi
   v="${v//\\/\\\\}"
   v="${v//\"/\\\"}"
+  # trim surrounding whitespace
+  v="${v#"${v%%[![:space:]]*}"}"
+  v="${v%"${v##*[![:space:]]}"}"
   echo "\"$v\""
 }
 
-_cmd_or_na() {
-  # Run command, return "N/A" on failure
-  eval "$1" 2>/dev/null || echo "N/A"
+_na() {
+  # Echo $1, or "N/A" when it is empty
+  local v="$1"
+  [[ -n "${v//[[:space:]]/}" ]] && echo "$v" || echo "N/A"
+}
+
+_trim_dot() {
+  # csrutil/fdesetup answer in sentences ("enabled.") - drop the full stop
+  local v="$1"
+  echo "${v%.}"
+}
+
+_scrub_url() {
+  # Web-app shortcut URLs sometimes carry an SSO code or token in the query
+  # string; redact those values the same way exported var names are filtered.
+  local u="$1"
+  printf '%s' "$u" | sed -E 's/((code|state|token|access_token|id_token|key|api_key|secret|password|auth)=)[^&]+/\1REDACTED/gI'
+}
+
+_probe_version() {
+  # Run a `--version`-style command and return its first line.
+  #
+  # stdin is closed because some tools (macOS `nano`, which is really pico)
+  # do not understand the flag and drop into their full-screen UI instead,
+  # which otherwise hangs the report. A non-zero exit or terminal escapes in
+  # the output mean we did not get a version, so report N/A rather than an
+  # error message.
+  local out status
+  out=$(eval "$1" </dev/null 2>&1 | head -1) && status=0 || status=$?
+  if (( status != 0 )) || [[ -z "$out" || "$out" == *$'\033'* ]]; then
+    echo "N/A"
+  else
+    echo "$out"
+  fi
+}
+
+_mdls_value() {
+  # Spotlight attribute for a path, or "N/A" when unset. mdls prints the
+  # literal string "(null)" for missing attributes and quotes string values.
+  local attr="$1" path="$2" v
+  v=$(mdls -name "$attr" "$path" 2>/dev/null | sed -n 's/^[^=]*= *//p') || v=""
+  v="${v%\"}"
+  v="${v#\"}"
+  [[ -z "$v" || "$v" == "(null)" ]] && v="N/A"
+  echo "$v"
+}
+
+# Turn a nested system_profiler tree into a flat REC:/FLD: stream.
+#   $1 = data type            e.g. SPUSBDataType
+#   $2 = indent spec          "10" for exactly 10 spaces, "6," for 6 or more
+#   $3 = fields to keep       pipe-separated, e.g. 'Vendor ID|Speed'
+# Device names in system_profiler are bulleted ("* JBL 780C", "** Keyboard"),
+# so the leading markers are stripped before use.
+_sp_records() {
+  local datatype="$1" indent="$2" keep="$3"
+  system_profiler "$datatype" 2>/dev/null | awk -v ind="$indent" -v keep="$keep" '
+    function slug(s) { gsub(/[^A-Za-z0-9]+/, "_", s); return tolower(s) }
+    BEGIN {
+      n = split(keep, k, "|")
+      for (i = 1; i <= n; i++) want[k[i]] = 1
+      # exact indent, optionally followed by the "* " / "** " bullet marker;
+      # a looser "[ ]*" here would also swallow the nested group headers
+      namere = "^ {" ind "}(\\*+ )?[A-Za-z0-9][^:]*:[ \t]*$"
+    }
+    $0 ~ namere {
+      name = $0
+      sub(/^[ \t*]+/, "", name)
+      sub(/:[ \t]*$/, "", name)
+      print "REC:" name
+      next
+    }
+    {
+      line = $0
+      sub(/^[ \t]+/, "", line)
+      p = index(line, ": ")
+      if (p == 0) next
+      key = substr(line, 1, p - 1)
+      if (!(key in want)) next
+      val = substr(line, p + 2)
+      sub(/[ \t]+$/, "", val)
+      print "FLD:" slug(key) ":" val
+    }
+  ' || true
+}
+
+# Emit a _sp_records stream as a YAML list under the given section.
+_emit_sp_records() {
+  local section="$1" list_indent="$2" datatype="$3" indent="$4" keep="$5"
+  local line rest in_rec=false
+  while IFS= read -r line; do
+    case "$line" in
+      REC:*)
+        in_rec=true
+        _emit "$section" "${list_indent}- name: $(_yaml_str "${line#REC:}")"
+        ;;
+      FLD:*)
+        # a field before any device name has no record to hang off
+        $in_rec || continue
+        rest="${line#FLD:}"
+        _emit "$section" "${list_indent}  ${rest%%:*}: $(_yaml_str "${rest#*:}")"
+        ;;
+    esac
+  done < <(_sp_records "$datatype" "$indent" "$keep")
 }
 
 # ---------------------------------------------------------------------------
 # SECTION: hardware
 # ---------------------------------------------------------------------------
 collect_hardware() {
-  local chip model mem storage_info
-  chip=$(system_profiler SPHardwareDataType 2>/dev/null | awk -F': ' '/Chip:/{print $2}' | xargs)
-  model=$(system_profiler SPHardwareDataType 2>/dev/null | awk -F': ' '/Model Name:/{print $2}' | xargs)
-  model_id=$(system_profiler SPHardwareDataType 2>/dev/null | awk -F': ' '/Model Identifier:/{print $2}' | xargs)
-  mem=$(system_profiler SPHardwareDataType 2>/dev/null | awk -F': ' '/Memory:/{print $2}' | xargs)
+  local hw_info chip model model_id mem cpu_cores perf_cores eff_cores
+  local gpu_cores serial_raw serial boot_rom
+
+  # One system_profiler call, reused for every field below. Keys are matched
+  # as a prefix because some of them carry a qualifier ("Serial Number
+  # (system):") rather than being followed straight by the colon.
+  hw_info=$(system_profiler SPHardwareDataType 2>/dev/null || true)
+  _hw_field() {
+    echo "$hw_info" | awk -v k="$1" '
+      { line = $0; sub(/^[ \t]+/, "", line)
+        if (index(line, k) != 1) next
+        p = index(line, ": "); if (p == 0) next
+        val = substr(line, p + 2); sub(/[ \t]+$/, "", val)
+        print val; exit }' || true
+  }
+
+  model=$(_hw_field "Model Name")
+  model_id=$(_hw_field "Model Identifier")
+  chip=$(_hw_field "Chip")
+  mem=$(_hw_field "Memory")
   cpu_cores=$(sysctl -n hw.physicalcpu 2>/dev/null || echo "N/A")
   perf_cores=$(sysctl -n hw.perflevel0.physicalcpu 2>/dev/null || echo "N/A")
   eff_cores=$(sysctl -n hw.perflevel1.physicalcpu 2>/dev/null || echo "N/A")
-  gpu_cores=$(system_profiler SPDisplaysDataType 2>/dev/null | awk -F': ' '/Total Number of Cores:/{print $2}' | xargs || echo "N/A")
-  serial_raw=$(system_profiler SPHardwareDataType 2>/dev/null | awk -F': ' '/Serial Number/{print $2}' | xargs)
+  gpu_cores=$(system_profiler SPDisplaysDataType 2>/dev/null \
+                | awk -F': ' '/Total Number of Cores:/{print $2; exit}' | xargs || true)
+  gpu_cores=$(_na "$gpu_cores")
+  serial_raw=$(_hw_field "Serial Number")
   serial=$(_sanitize_serial "$serial_raw")
-  boot_rom=$(system_profiler SPHardwareDataType 2>/dev/null | awk -F': ' '/Boot ROM Version:/{print $2}' | xargs || echo "N/A")
+  # Apple silicon reports "System Firmware Version"; Intel reports "Boot ROM Version"
+  boot_rom=$(_hw_field "System Firmware Version")
+  [[ -n "$boot_rom" ]] || boot_rom=$(_hw_field "Boot ROM Version")
+  boot_rom=$(_na "$boot_rom")
 
   _emit hardware "hardware:"
   _emit hardware "  model: $(_yaml_str "$model")"
@@ -103,27 +266,28 @@ collect_hardware() {
   _emit hardware "  cpu_cores_physical: $cpu_cores"
   _emit hardware "  cpu_perf_cores: $perf_cores"
   _emit hardware "  cpu_efficiency_cores: $eff_cores"
-  _emit hardware "  gpu_cores: $gpu_cores"
+  _emit hardware "  gpu_cores: $(_yaml_str "$gpu_cores")"
   _emit hardware "  serial_masked: $(_yaml_str "$serial")"
   _emit hardware "  boot_rom: $(_yaml_str "$boot_rom")"
 
   # Battery
-  local batt_info cycle health
-  batt_info=$(system_profiler SPPowerDataType 2>/dev/null)
-  cycle=$(echo "$batt_info" | awk -F': ' '/Cycle Count:/{print $2}' | xargs || echo "N/A")
-  health=$(echo "$batt_info" | awk -F': ' '/Condition:/{print $2}' | xargs || echo "N/A")
-  max_cap=$(echo "$batt_info" | awk -F': ' '/Maximum Capacity:/{print $2}' | xargs || echo "N/A")
+  local batt_info cycle health max_cap
+  batt_info=$(system_profiler SPPowerDataType 2>/dev/null || true)
+  cycle=$(echo "$batt_info" | awk -F': ' '/Cycle Count:/{print $2; exit}' | xargs || true)
+  health=$(echo "$batt_info" | awk -F': ' '/Condition:/{print $2; exit}' | xargs || true)
+  max_cap=$(echo "$batt_info" | awk -F': ' '/Maximum Capacity:/{print $2; exit}' | xargs || true)
   _emit hardware "  battery:"
-  _emit hardware "    cycle_count: $cycle"
-  _emit hardware "    condition: $(_yaml_str "$health")"
-  _emit hardware "    maximum_capacity: $(_yaml_str "$max_cap")"
+  _emit hardware "    cycle_count: $(_yaml_str "$(_na "$cycle")")"
+  _emit hardware "    condition: $(_yaml_str "$(_na "$health")")"
+  _emit hardware "    maximum_capacity: $(_yaml_str "$(_na "$max_cap")")"
 }
 
 # ---------------------------------------------------------------------------
 # SECTION: os
 # ---------------------------------------------------------------------------
 collect_os() {
-  local os_name os_version os_build kernel arch uptime
+  local os_name os_version os_build kernel arch uptime hostname
+  local sip gatekeeper filevault
   os_name=$(sw_vers -productName 2>/dev/null || echo "N/A")
   os_version=$(sw_vers -productVersion 2>/dev/null || echo "N/A")
   os_build=$(sw_vers -buildVersion 2>/dev/null || echo "N/A")
@@ -131,9 +295,9 @@ collect_os() {
   arch=$(uname -m 2>/dev/null || echo "N/A")
   uptime=$(uptime | sed 's/.*up //' | sed 's/,.*//' | xargs || echo "N/A")
   hostname=$(scutil --get ComputerName 2>/dev/null || hostname)
-  sip=$(csrutil status 2>/dev/null | awk '{print $NF}' || echo "N/A")
-  gatekeeper=$(spctl --status 2>/dev/null | awk '{print $NF}' || echo "N/A")
-  filevault=$(fdesetup status 2>/dev/null | awk '{print $NF}' || echo "N/A")
+  sip=$(_trim_dot "$(csrutil status 2>/dev/null | awk '{print $NF; exit}' || echo "N/A")")
+  gatekeeper=$(_trim_dot "$(spctl --status 2>/dev/null | awk '{print $NF; exit}' || echo "N/A")")
+  filevault=$(_trim_dot "$(fdesetup status 2>/dev/null | awk '{print $NF; exit}' || echo "N/A")")
 
   _emit os "os:"
   _emit os "  name: $(_yaml_str "$os_name")"
@@ -148,10 +312,12 @@ collect_os() {
   _emit os "    gatekeeper: $(_yaml_str "$gatekeeper")"
   _emit os "    filevault: $(_yaml_str "$filevault")"
 
-  # Pending updates
+  # Pending updates. `grep -c` already prints 0 when nothing matches, so it
+  # only needs its exit status swallowed - a `|| echo 0` would print a second
+  # count and turn the value into two lines.
   local updates
-  updates=$(softwareupdate -l 2>&1 | grep -c '\*' || echo "0")
-  _emit os "  pending_updates: $updates"
+  updates=$(softwareupdate -l 2>&1 | grep -c '^[[:space:]]*\*' || true)
+  _emit os "  pending_updates: ${updates:-0}"
 }
 
 # ---------------------------------------------------------------------------
@@ -161,21 +327,25 @@ collect_storage() {
   _emit storage "storage:"
   _emit storage "  volumes:"
 
-  df -H 2>/dev/null | grep -E '^/dev/' | while read -r fs size used avail pct mount; do
+  # -P keeps df to the 6 POSIX columns (BSD df otherwise adds inode columns
+  # and the mountpoint stops being the last field).
+  local fs size used avail pct mount
+  while read -r fs size used avail pct mount; do
     _emit storage "    - filesystem: $(_yaml_str "$fs")"
     _emit storage "      mountpoint: $(_yaml_str "$mount")"
     _emit storage "      size: $(_yaml_str "$size")"
     _emit storage "      used: $(_yaml_str "$used")"
     _emit storage "      available: $(_yaml_str "$avail")"
     _emit storage "      use_percent: $(_yaml_str "$pct")"
-  done
+  done < <("$DF_BIN" -P -H 2>/dev/null | grep -E '^/dev/' || true)
 
   # APFS container info
-  local apfs_info
+  local line
   _emit storage "  apfs_containers:"
-  diskutil list 2>/dev/null | grep -E 'APFS Container|APFS Volume' | while IFS= read -r line; do
-    _emit storage "    - $(_yaml_str "$(echo "$line" | xargs)")"
-  done
+  while IFS= read -r line; do
+    [[ -n "$line" ]] || continue
+    _emit storage "    - $(_yaml_str "$line")"
+  done < <(diskutil list 2>/dev/null | grep -E 'APFS Container|APFS Volume' || true)
 }
 
 # ---------------------------------------------------------------------------
@@ -186,10 +356,12 @@ collect_network() {
 
   # Active interfaces only
   _emit network "  interfaces:"
-  local iface ip mac
-  for iface in $(networksetup -listallhardwareports 2>/dev/null | awk '/Device:/{print $2}'); do
-    ip=$(ipconfig getifaddr "$iface" 2>/dev/null || echo "")
-    mac=$(networksetup -getmacaddress "$iface" 2>/dev/null | awk '{print $3}' || echo "")
+  local iface ip mac ip_masked mac_masked
+  while read -r iface; do
+    [[ -n "$iface" ]] || continue
+    ip=$(ipconfig getifaddr "$iface" 2>/dev/null || true)
+    mac=$(networksetup -getmacaddress "$iface" 2>/dev/null | awk '{print $3; exit}' || true)
+    [[ "$mac" == "(null)" ]] && mac=""
     [[ -z "$ip" && -z "$mac" ]] && continue
     # Mask last octet of IP and last segment of MAC for privacy
     ip_masked=$(echo "$ip" | sed 's/\.[0-9]*$/.xxx/')
@@ -197,24 +369,28 @@ collect_network() {
     _emit network "    - interface: $(_yaml_str "$iface")"
     _emit network "      ip_masked: $(_yaml_str "$ip_masked")"
     _emit network "      mac_masked: $(_yaml_str "$mac_masked")"
-  done
+  done < <(networksetup -listallhardwareports 2>/dev/null | awk '/Device:/{print $2}' || true)
 
   # Current WiFi SSID (no password, no BSSID)
   local ssid
-  ssid=$(networksetup -getairportnetwork en0 2>/dev/null | awk -F': ' '{print $2}' || echo "N/A")
-  _emit network "  wifi_ssid: $(_yaml_str "$ssid")"
+  ssid=$(networksetup -getairportnetwork en0 2>/dev/null | awk -F': ' 'NF>1{print $2; exit}' || true)
+  _emit network "  wifi_ssid: $(_yaml_str "$(_na "$ssid")")"
 
   # DNS servers
+  local dns
   _emit network "  dns_servers:"
-  scutil --dns 2>/dev/null | awk '/nameserver/{print $3}' | sort -u | while read -r dns; do
+  while read -r dns; do
+    [[ -n "$dns" ]] || continue
     _emit network "    - $(_yaml_str "$dns")"
-  done
+  done < <(scutil --dns 2>/dev/null | awk '/nameserver/{print $3}' | sort -u || true)
 
   # VPN connections configured (names only, no credentials)
+  local vpn
   _emit network "  vpn_configs:"
-  networksetup -listallnetworkservices 2>/dev/null | grep -i vpn | while IFS= read -r vpn; do
+  while IFS= read -r vpn; do
+    [[ -n "$vpn" ]] || continue
     _emit network "    - $(_yaml_str "$vpn")"
-  done
+  done < <(networksetup -listallnetworkservices 2>/dev/null | grep -i vpn || true)
 }
 
 # ---------------------------------------------------------------------------
@@ -223,39 +399,27 @@ collect_network() {
 collect_devices() {
   _emit devices "devices:"
 
-  # USB devices
+  # USB devices. Hubs nest arbitrarily deep, so take any name at 6+ spaces.
   _emit devices "  usb:"
-  system_profiler SPUSBDataType 2>/dev/null | awk -F': ' '/Product ID:|Vendor ID:|Manufacturer:|Speed:/{
-    key=$1; gsub(/^ +/,"",key); val=$2; gsub(/^ +/,"",val)
-    print "    " key ": \"" val "\""
-  }' | while IFS= read -r line; do
-    _emit devices "$line"
-  done
+  _emit_sp_records devices "    " SPUSBDataType "6," 'Product ID|Vendor ID|Manufacturer|Speed'
 
   # Bluetooth devices (paired, names only - no addresses)
   _emit devices "  bluetooth_paired:"
-  system_profiler SPBluetoothDataType 2>/dev/null | awk '/^\s{10}[A-Za-z].*:$/{gsub(/:$/,""); gsub(/^ +/,""); print "    - \"" $0 "\""}' | \
-    while IFS= read -r line; do _emit devices "$line"; done
+  _emit_sp_records devices "    " SPBluetoothDataType "10" 'Minor Type'
 
-  # Thunderbolt / USB4
+  # Thunderbolt / USB4 - one record per bus
   _emit devices "  thunderbolt:"
-  system_profiler SPThunderboltDataType 2>/dev/null | awk -F': ' '/Device Name:|Vendor Name:/{
-    key=$1; gsub(/^ +/,"",key); val=$2
-    print "    " key ": \"" val "\""
-  }' | while IFS= read -r line; do _emit devices "$line"; done
+  _emit_sp_records devices "    " SPThunderboltDataType "4" 'Device Name|Vendor Name'
 
   # Audio devices
   _emit devices "  audio_devices:"
-  system_profiler SPAudioDataType 2>/dev/null | awk -F': ' '/^ {8}[A-Za-z].*:$/{
-    name=$1; gsub(/^ +/,"",name); print "    - \"" name "\""
-  }' | while IFS= read -r line; do _emit devices "$line"; done
+  _emit_sp_records devices "    " SPAudioDataType "8" \
+    'Manufacturer|Transport|Default Input Device|Default Output Device'
 
   # Displays
   _emit devices "  displays:"
-  system_profiler SPDisplaysDataType 2>/dev/null | awk -F': ' '/Resolution:|Pixel Depth:|Display Type:|Connection Type:/{
-    key=$1; gsub(/^ +/,"",key); val=$2
-    print "    " key ": \"" val "\""
-  }' | while IFS= read -r line; do _emit devices "$line"; done
+  _emit_sp_records devices "    " SPDisplaysDataType "8" \
+    'Display Type|Resolution|Pixel Depth|Connection Type|Main Display'
 }
 
 # ---------------------------------------------------------------------------
@@ -267,51 +431,84 @@ collect_apps() {
   # All installed .app bundles with version and last-used date
   _emit apps "  installed:"
   local app_dirs=("/Applications" "$HOME/Applications")
+  local dir app name version last_used use_count bundle_id
   for dir in "${app_dirs[@]}"; do
     [[ -d "$dir" ]] || continue
-    find "$dir" -maxdepth 2 -name "*.app" -type d 2>/dev/null | sort | while read -r app; do
-      local name version last_used use_count bundle_id
+    while IFS= read -r app; do
+      [[ -n "$app" ]] || continue
       name=$(basename "$app" .app)
       version=$(defaults read "$app/Contents/Info" CFBundleShortVersionString 2>/dev/null \
                 || defaults read "$app/Contents/Info" CFBundleVersion 2>/dev/null \
                 || echo "N/A")
       bundle_id=$(defaults read "$app/Contents/Info" CFBundleIdentifier 2>/dev/null || echo "N/A")
-      last_used=$(mdls -name kMDItemLastUsedDate "$app" 2>/dev/null | awk -F'= ' '{print $2}' | tr -d '(null)' | xargs || echo "N/A")
-      use_count=$(mdls -name kMDItemUseCount "$app" 2>/dev/null | awk -F'= ' '{print $2}' | tr -d '(null)' | xargs || echo "N/A")
+      last_used=$(_mdls_value kMDItemLastUsedDate "$app")
+      use_count=$(_mdls_value kMDItemUseCount "$app")
       _emit apps "    - name: $(_yaml_str "$name")"
       _emit apps "      bundle_id: $(_yaml_str "$bundle_id")"
       _emit apps "      version: $(_yaml_str "$version")"
       _emit apps "      last_used: $(_yaml_str "$last_used")"
       _emit apps "      use_count: $(_yaml_str "$use_count")"
       _emit apps "      path: $(_yaml_str "$app")"
-    done
+    done < <(find "$dir" -maxdepth 2 -name "*.app" -type d 2>/dev/null | sort || true)
   done
 
-  # Homebrew casks
+  # Homebrew casks. `brew list --cask --versions` gives every version in one
+  # call; `brew info` per cask took minutes for the same data.
+  local cask ver
   if command -v brew &>/dev/null; then
     _emit apps "  homebrew_casks:"
-    brew list --cask 2>/dev/null | while read -r cask; do
-      local ver
-      ver=$(brew info --cask "$cask" 2>/dev/null | awk 'NR==1{print $NF}' || echo "N/A")
+    while read -r cask ver; do
+      [[ -n "$cask" ]] || continue
       _emit apps "    - name: $(_yaml_str "$cask")"
-      _emit apps "      version: $(_yaml_str "$ver")"
-    done
+      _emit apps "      version: $(_yaml_str "$(_na "$ver")")"
+    done < <(brew list --cask --versions 2>/dev/null || true)
   fi
 
   # Mac App Store apps via mas (if installed)
+  local line mas_id mas_name mas_ver
   if command -v mas &>/dev/null; then
     _emit apps "  mas_apps:"
-    mas list 2>/dev/null | while read -r id name version; do
-      _emit apps "    - name: $(_yaml_str "$name")"
-      _emit apps "      mas_id: $id"
-      _emit apps "      version: $(_yaml_str "$version")"
-    done
+    while IFS= read -r line; do
+      [[ -n "$line" ]] || continue
+      # "<id>  <name with spaces>  (<version>)"
+      mas_id=${line%%[[:space:]]*}
+      mas_ver=${line##*[[:space:]]}
+      mas_ver=${mas_ver#\(}
+      mas_ver=${mas_ver%\)}
+      mas_name=${line#"$mas_id"}
+      mas_name=${mas_name%"${line##*[[:space:]]}"}
+      mas_name=$(echo "$mas_name" | xargs || true)
+      _emit apps "    - name: $(_yaml_str "$mas_name")"
+      _emit apps "      mas_id: $(_yaml_str "$mas_id")"
+      _emit apps "      version: $(_yaml_str "$mas_ver")"
+    done < <(mas list 2>/dev/null || true)
   fi
 }
 
 # ---------------------------------------------------------------------------
 # SECTION: web_apps
 # ---------------------------------------------------------------------------
+_json_field() {
+  # Read one key out of a JSON file without trusting it as code
+  local file="$1" key="$2" fallback="${3:-}"
+  command -v python3 &>/dev/null || { echo "N/A"; return; }
+  python3 -I -c '
+import json, sys
+try:
+    with open(sys.argv[1]) as fh:
+        d = json.load(fh)
+except Exception:
+    print("N/A"); sys.exit(0)
+if not isinstance(d, dict):
+    print("N/A"); sys.exit(0)
+for k in sys.argv[2:]:
+    v = d.get(k)
+    if v:
+        print(v); sys.exit(0)
+print("N/A")
+' "$file" "$key" ${fallback:+"$fallback"} 2>/dev/null || echo "N/A"
+}
+
 collect_web_apps() {
   _emit web_apps "web_apps:"
 
@@ -323,8 +520,9 @@ collect_web_apps() {
     "Microsoft Edge:$HOME/Library/Application Support/Microsoft Edge"
   )
 
+  local entry browser_name browser_path profile_dir web_apps_dir
+  local manifest app_name app_url last_launch
   for entry in "${browsers[@]}"; do
-    local browser_name browser_path
     browser_name="${entry%%:*}"
     browser_path="${entry#*:}"
 
@@ -335,37 +533,68 @@ collect_web_apps() {
     # Scan all profiles
     for profile_dir in "$browser_path"/Default "$browser_path"/Profile\ *; do
       [[ -d "$profile_dir" ]] || continue
-      local web_apps_dir="$profile_dir/Web Applications"
+      web_apps_dir="$profile_dir/Web Applications"
       [[ -d "$web_apps_dir" ]] || continue
 
-      find "$web_apps_dir" -name "*.json" 2>/dev/null | while read -r manifest; do
-        local app_name app_url last_launch
-        app_name=$(python3 -c "import json,sys; d=json.load(open('$manifest')); print(d.get('name','N/A'))" 2>/dev/null || echo "N/A")
-        app_url=$(python3 -c "import json,sys; d=json.load(open('$manifest')); print(d.get('start_url',d.get('scope','N/A')))" 2>/dev/null || echo "N/A")
-        last_launch=$(mdls -name kMDItemLastUsedDate "$manifest" 2>/dev/null | awk -F'= ' '{print $2}' | tr -d '(null)' | xargs || echo "N/A")
+      # These directories are often unreadable under TCC. Say so, otherwise
+      # an empty list looks like "no web apps installed".
+      if ! ls "$web_apps_dir" >/dev/null 2>&1; then
+        _emit web_apps "    # $(basename "$profile_dir"): not readable (grant Full Disk Access to your terminal)"
+        continue
+      fi
+
+      # find also exits non-zero on a permission error - swallow it rather
+      # than abort the whole report.
+      while IFS= read -r manifest; do
+        [[ -n "$manifest" ]] || continue
+        app_name=$(_json_field "$manifest" name)
+        app_url=$(_json_field "$manifest" start_url scope)
+        last_launch=$(_mdls_value kMDItemLastUsedDate "$manifest")
         _emit web_apps "    - name: $(_yaml_str "$app_name")"
-        _emit web_apps "      url: $(_yaml_str "$app_url")"
+        _emit web_apps "      url: $(_yaml_str "$(_scrub_url "$app_url")")"
         _emit web_apps "      last_launch: $(_yaml_str "$last_launch")"
         _emit web_apps "      profile: $(_yaml_str "$(basename "$profile_dir")")"
-      done
-    done
-
-    # Also check ~/Applications for browser-generated .app wrappers
-    find "$HOME/Applications" -maxdepth 2 -name "*.app" 2>/dev/null | while read -r app; do
-      local info_plist="$app/Contents/Info.plist"
-      [[ -f "$info_plist" ]] || continue
-      local crapp_url
-      crapp_url=$(defaults read "$app/Contents/Info" CrAppModeStartupUrl 2>/dev/null || echo "")
-      [[ -z "$crapp_url" ]] && continue
-      local app_name last_used
-      app_name=$(basename "$app" .app)
-      last_used=$(mdls -name kMDItemLastUsedDate "$app" 2>/dev/null | awk -F'= ' '{print $2}' | tr -d '(null)' | xargs || echo "N/A")
-      _emit web_apps "    - name: $(_yaml_str "$app_name")"
-      _emit web_apps "      url: $(_yaml_str "$crapp_url")"
-      _emit web_apps "      last_used: $(_yaml_str "$last_used")"
-      _emit web_apps "      type: \"app_wrapper\""
+      done < <(find "$web_apps_dir" -name "*.json" 2>/dev/null || true)
     done
   done
+
+  # Installed web apps that live as .app wrappers in ~/Applications. These are
+  # not tied to any one browser, so they get their own key instead of being
+  # repeated under every browser found above.
+  #
+  # Chromium writes CrAppModeShortcutURL / CrAppModeShortcutName (the old
+  # CrAppModeStartupUrl key is kept as a fallback); Safari web apps carry
+  # WKManifestURL instead. Checking only one of these found nothing at all.
+  local app url wrapper_name last_used kind owner
+  _emit web_apps "  app_wrappers:"
+  if [[ -d "$HOME/Applications" ]]; then
+    while IFS= read -r app; do
+      [[ -n "$app" ]] || continue
+      [[ -f "$app/Contents/Info.plist" ]] || continue
+
+      url=$(defaults read "$app/Contents/Info" CrAppModeShortcutURL 2>/dev/null || true)
+      [[ -n "$url" ]] || url=$(defaults read "$app/Contents/Info" CrAppModeStartupUrl 2>/dev/null || true)
+      if [[ -n "$url" ]]; then
+        kind="chromium"
+        wrapper_name=$(defaults read "$app/Contents/Info" CrAppModeShortcutName 2>/dev/null || basename "$app" .app)
+        owner=$(defaults read "$app/Contents/Info" CrBundleIdentifier 2>/dev/null || echo "N/A")
+      else
+        url=$(defaults read "$app/Contents/Info" WKManifestURL 2>/dev/null || true)
+        [[ -n "$url" ]] || continue
+        kind="safari"
+        wrapper_name=$(defaults read "$app/Contents/Info" CFBundleName 2>/dev/null || basename "$app" .app)
+        owner="com.apple.Safari"
+      fi
+
+      last_used=$(_mdls_value kMDItemLastUsedDate "$app")
+      _emit web_apps "    - name: $(_yaml_str "$wrapper_name")"
+      _emit web_apps "      url: $(_yaml_str "$(_scrub_url "$url")")"
+      _emit web_apps "      last_used: $(_yaml_str "$last_used")"
+      _emit web_apps "      browser: $(_yaml_str "$owner")"
+      _emit web_apps "      type: $(_yaml_str "${kind}_app_wrapper")"
+      _emit web_apps "      path: $(_yaml_str "$app")"
+    done < <(find "$HOME/Applications" -maxdepth 2 -name "*.app" 2>/dev/null | sort || true)
+  fi
 }
 
 # ---------------------------------------------------------------------------
@@ -375,28 +604,32 @@ collect_services() {
   _emit services "services:"
 
   # Running launchd user services
+  local label pid port cmd
   _emit services "  launchd_user_running:"
-  launchctl list 2>/dev/null | awk 'NR>1 && $3 != "-" && $1 != "-" {print $3, $1}' | sort | \
-    while read -r label pid; do
-      _emit services "    - label: $(_yaml_str "$label")"
-      _emit services "      pid: $pid"
-    done
+  while read -r label pid; do
+    [[ -n "$label" ]] || continue
+    _emit services "    - label: $(_yaml_str "$label")"
+    _emit services "      pid: $pid"
+  done < <(launchctl list 2>/dev/null | awk 'NR>1 && $3 != "-" && $1 != "-" {print $3, $1}' | sort || true)
 
-  # System-level services (names only, no sensitive detail)
+  # System-level services (names only, no sensitive detail).
+  # -n so a missing sudo timestamp fails fast instead of blocking on a
+  # password prompt with its stderr swallowed.
   _emit services "  launchd_system_loaded:"
-  sudo launchctl list 2>/dev/null | awk 'NR>1 && $3 != "-" {print $3}' | sort | \
-    while read -r label; do
-      _emit services "    - $(_yaml_str "$label")"
-    done || true
+  while read -r label; do
+    [[ -n "$label" ]] || continue
+    _emit services "    - $(_yaml_str "$label")"
+  done < <(sudo -n launchctl list 2>/dev/null | awk 'NR>1 && $3 != "-" {print $3}' | sort || true)
 
   # Listening ports (local only, no remote info)
   _emit services "  listening_ports:"
-  lsof -iTCP -sTCP:LISTEN -nP 2>/dev/null | awk 'NR>1 {split($9,a,":"); print a[length(a)], $1, $2}' | sort -n | \
-    while read -r port cmd pid; do
-      _emit services "    - port: $port"
-      _emit services "      process: $(_yaml_str "$cmd")"
-      _emit services "      pid: $pid"
-    done
+  while read -r port cmd pid; do
+    [[ -n "$port" ]] || continue
+    _emit services "    - port: $(_yaml_str "$port")"
+    _emit services "      process: $(_yaml_str "$cmd")"
+    _emit services "      pid: $pid"
+  done < <(lsof -iTCP -sTCP:LISTEN -nP 2>/dev/null \
+             | awk 'NR>1 {split($9,a,":"); print a[length(a)], $1, $2}' | sort -n -u || true)
 }
 
 # ---------------------------------------------------------------------------
@@ -405,34 +638,41 @@ collect_services() {
 collect_startup() {
   _emit startup "startup:"
 
-  # Login items via AppleScript (most reliable on modern macOS)
+  # Login items via AppleScript (most reliable on modern macOS).
+  # osascript returns "One, Two, Three" - split on the commas only, since
+  # splitting on spaces too would shred every multi-word app name.
+  local item
   _emit startup "  login_items:"
-  osascript -e 'tell application "System Events" to get the name of every login item' 2>/dev/null | \
-    tr ',' '\n' | xargs | tr ' ' '\n' | while read -r item; do
-      [[ -n "$item" ]] && _emit startup "    - $(_yaml_str "$item")"
-    done
+  while IFS= read -r item; do
+    item=$(echo "$item" | xargs || true)
+    [[ -n "$item" ]] && _emit startup "    - $(_yaml_str "$item")"
+  done < <(osascript -e 'tell application "System Events" to get the name of every login item' 2>/dev/null \
+             | tr ',' '\n' || true)
 
-  # LaunchAgents (user)
-  _emit startup "  launch_agents_user:"
+  # LaunchAgents (user and system)
   local agent_dirs=("$HOME/Library/LaunchAgents" "/Library/LaunchAgents")
+  local dir plist label disabled enabled
+  _emit startup "  launch_agents_user:"
   for dir in "${agent_dirs[@]}"; do
     [[ -d "$dir" ]] || continue
-    find "$dir" -name "*.plist" 2>/dev/null | while read -r plist; do
-      local label enabled
+    while IFS= read -r plist; do
+      [[ -n "$plist" ]] || continue
       label=$(defaults read "$plist" Label 2>/dev/null || basename "$plist" .plist)
-      enabled=$( (defaults read "$plist" Disabled 2>/dev/null && echo "false") || echo "true")
+      disabled=$(defaults read "$plist" Disabled 2>/dev/null || echo "0")
+      case "$disabled" in 1|true|yes) enabled="false" ;; *) enabled="true" ;; esac
       _emit startup "    - label: $(_yaml_str "$label")"
       _emit startup "      source: $(_yaml_str "$dir")"
-    done
+      _emit startup "      enabled: $enabled"
+    done < <(find "$dir" -name "*.plist" 2>/dev/null | sort || true)
   done
 
   # LaunchDaemons (system)
   _emit startup "  launch_daemons_system:"
-  find "/Library/LaunchDaemons" -name "*.plist" 2>/dev/null | while read -r plist; do
-    local label
+  while IFS= read -r plist; do
+    [[ -n "$plist" ]] || continue
     label=$(defaults read "$plist" Label 2>/dev/null || basename "$plist" .plist)
     _emit startup "    - $(_yaml_str "$label")"
-  done
+  done < <(find "/Library/LaunchDaemons" -name "*.plist" 2>/dev/null | sort || true)
 }
 
 # ---------------------------------------------------------------------------
@@ -441,26 +681,26 @@ collect_startup() {
 collect_dev_tools() {
   _emit dev_tools "dev_tools:"
 
+  local tool ver name cmd entry
   # Package managers
   _emit dev_tools "  package_managers:"
   for tool in brew port nix; do
     if command -v "$tool" &>/dev/null; then
-      local ver
-      ver=$($tool --version 2>/dev/null | head -1 || echo "N/A")
+      ver=$(_probe_version "$tool --version")
       _emit dev_tools "    - name: $(_yaml_str "$tool")"
       _emit dev_tools "      version: $(_yaml_str "$ver")"
     fi
   done
 
-  # Homebrew formulae (names + versions)
+  # Homebrew formulae (names + versions), one call instead of one per formula
+  local formula
   if command -v brew &>/dev/null; then
     _emit dev_tools "  homebrew_formulae:"
-    brew list --formula 2>/dev/null | while read -r formula; do
-      local ver
-      ver=$(brew info "$formula" 2>/dev/null | awk 'NR==1{print $NF}' || echo "N/A")
+    while read -r formula ver; do
+      [[ -n "$formula" ]] || continue
       _emit dev_tools "    - name: $(_yaml_str "$formula")"
-      _emit dev_tools "      version: $(_yaml_str "$ver")"
-    done
+      _emit dev_tools "      version: $(_yaml_str "$(_na "$ver")")"
+    done < <(brew list --formula --versions 2>/dev/null || true)
   fi
 
   # Runtimes and tools
@@ -489,24 +729,26 @@ collect_dev_tools() {
     "gcc:gcc --version"
   )
   for entry in "${runtime_tools[@]}"; do
-    local name cmd ver
     name="${entry%%:*}"
     cmd="${entry#*:}"
     if command -v "$name" &>/dev/null; then
-      ver=$(eval "$cmd" 2>&1 | head -1 || echo "N/A")
+      ver=$(_probe_version "$cmd")
       _emit dev_tools "    - name: $(_yaml_str "$name")"
       _emit dev_tools "      version: $(_yaml_str "$ver")"
     fi
   done
 
-  # Version managers
+  # Version managers (nvm and friends are often shell functions, not binaries)
+  local vm
   _emit dev_tools "  version_managers:"
   for vm in nvm rbenv pyenv asdf volta fnm; do
-    if command -v "$vm" &>/dev/null || [[ -d "$HOME/.$vm" ]] || [[ -d "$HOME/.${vm}" ]]; then
-      local ver
-      ver=$(command -v "$vm" &>/dev/null && $vm --version 2>/dev/null | head -1 || echo "installed")
+    if command -v "$vm" &>/dev/null; then
+      ver=$(_probe_version "$vm --version")
       _emit dev_tools "    - name: $(_yaml_str "$vm")"
       _emit dev_tools "      version: $(_yaml_str "$ver")"
+    elif [[ -d "$HOME/.$vm" ]]; then
+      _emit dev_tools "    - name: $(_yaml_str "$vm")"
+      _emit dev_tools "      version: \"installed\""
     fi
   done
 
@@ -523,11 +765,10 @@ collect_dev_tools() {
     "zed:zed --version"
   )
   for entry in "${editor_tools[@]}"; do
-    local name cmd ver
     name="${entry%%:*}"
     cmd="${entry#*:}"
     if command -v "$name" &>/dev/null; then
-      ver=$(eval "$cmd" 2>&1 | head -1 || echo "N/A")
+      ver=$(_probe_version "$cmd")
       _emit dev_tools "    - name: $(_yaml_str "$name")"
       _emit dev_tools "      version: $(_yaml_str "$ver")"
     fi
@@ -538,8 +779,8 @@ collect_dev_tools() {
   local cloud_tools=(aws gcloud az terraform kubectl helm docker podman fly wrangler vercel netlify supabase)
   for tool in "${cloud_tools[@]}"; do
     if command -v "$tool" &>/dev/null; then
-      local ver
-      ver=$($tool --version 2>/dev/null | head -1 || $tool version 2>/dev/null | head -1 || echo "N/A")
+      ver=$(_probe_version "$tool --version")
+      [[ "$ver" == "N/A" ]] && ver=$(_probe_version "$tool version")
       _emit dev_tools "    - name: $(_yaml_str "$tool")"
       _emit dev_tools "      version: $(_yaml_str "$ver")"
     fi
@@ -548,16 +789,16 @@ collect_dev_tools() {
   # Git config (safe fields only)
   _emit dev_tools "  git:"
   if command -v git &>/dev/null; then
-    local git_ver git_user git_email_domain
-    git_ver=$(git --version 2>/dev/null | awk '{print $NF}')
+    local git_ver git_user git_email_domain git_email_full
+    # "git version 2.54.0 (Apple Git-157)" - $NF would give "Git-157)"
+    git_ver=$(git --version 2>/dev/null | awk '{print $3; exit}' || true)
     git_user=$(git config --global user.name 2>/dev/null || echo "N/A")
     # Only reveal email domain, not full address
-    local git_email_full
     git_email_full=$(git config --global user.email 2>/dev/null || echo "")
-    git_email_domain=$(echo "$git_email_full" | awk -F'@' '{print $2}' || echo "N/A")
-    _emit dev_tools "    version: $(_yaml_str "$git_ver")"
-    _emit dev_tools "    user_name: $(_yaml_str "$git_user")"
-    _emit dev_tools "    email_domain: $(_yaml_str "$git_email_domain")"
+    git_email_domain=$(echo "$git_email_full" | awk -F'@' 'NF>1{print $2}' || true)
+    _emit dev_tools "    version: $(_yaml_str "$(_na "$git_ver")")"
+    _emit dev_tools "    user_name: $(_yaml_str "$(_na "$git_user")")"
+    _emit dev_tools "    email_domain: $(_yaml_str "$(_na "$git_email_domain")")"
     _emit dev_tools "    default_branch: $(_yaml_str "$(git config --global init.defaultBranch 2>/dev/null || echo 'N/A')")"
     _emit dev_tools "    core_editor: $(_yaml_str "$(git config --global core.editor 2>/dev/null || echo 'N/A')")"
   fi
@@ -566,66 +807,67 @@ collect_dev_tools() {
 # ---------------------------------------------------------------------------
 # SECTION: shell
 # ---------------------------------------------------------------------------
+# NOTE on the extractors below: BSD sed (which is what macOS ships) has no
+# \s shorthand, so they all use POSIX [[:space:]] classes. They also end in
+# `|| true` because grep exits 1 on "no match", which under `set -o pipefail`
+# would otherwise abort the run.
 
 # Extract sourced file paths from a shell rc file (lines with `source` or `.`)
 _extract_sourced_files() {
   local file="$1"
-  grep -E '^\s*(source|\.)\s+' "$file" 2>/dev/null \
-    | sed -E 's/^\s*(source|\.)\s+//' \
+  { grep -E '^[[:space:]]*(source|\.)[[:space:]]+' "$file" 2>/dev/null \
+    | sed -E 's/^[[:space:]]*(source|\.)[[:space:]]+//' \
     | sed 's/[[:space:]].*//' \
     | sed "s|~|$HOME|g" \
-    | sed "s|\$HOME|$HOME|g" \
-    | while read -r f; do
-        echo "$f"
-      done
+    | sed "s|\$HOME|$HOME|g" ; } || true
 }
 
 # Extract alias definitions from a file
 _extract_aliases() {
   local file="$1"
-  grep -E '^\s*alias\s+' "$file" 2>/dev/null \
-    | sed -E "s/^\s*alias\s+//" \
+  { grep -E '^[[:space:]]*alias[[:space:]]+' "$file" 2>/dev/null \
+    | sed -E 's/^[[:space:]]*alias[[:space:]]+//' \
     | awk -F'=' '{print $1}' \
-    | xargs
+    | xargs ; } || true
 }
 
 # Extract function names defined in a file
 _extract_functions() {
   local file="$1"
-  grep -E '^\s*[a-zA-Z_][a-zA-Z0-9_]*\s*\(\s*\)' "$file" 2>/dev/null \
-    | sed -E 's/\s*\(\s*\).*//' \
-    | xargs
+  { grep -E '^[[:space:]]*[a-zA-Z_][a-zA-Z0-9_]*[[:space:]]*\([[:space:]]*\)' "$file" 2>/dev/null \
+    | sed -E 's/[[:space:]]*\([[:space:]]*\).*//' \
+    | sed -E 's/^[[:space:]]+//' \
+    | xargs ; } || true
 }
 
 # Extract export lines - names only, no values (could contain secrets)
 _extract_exports() {
   local file="$1"
-  grep -E '^\s*export\s+' "$file" 2>/dev/null \
-    | sed -E 's/^\s*export\s+//' \
+  { grep -E '^[[:space:]]*export[[:space:]]+' "$file" 2>/dev/null \
+    | sed -E 's/^[[:space:]]*export[[:space:]]+//' \
     | awk -F'=' '{print $1}' \
     | grep -v -iE '(key|secret|token|pass|pwd|credential|auth|api)' \
-    | xargs
+    | xargs ; } || true
 }
 
 # Extract PATH modifications
 _extract_path_mods() {
   local file="$1"
-  grep -iE 'PATH=' "$file" 2>/dev/null \
+  { grep -iE 'PATH=' "$file" 2>/dev/null \
     | sed "s|$HOME|~|g" \
-    | sed 's/export //' \
-    | while IFS= read -r line; do echo "$line"; done
+    | sed -E 's/^[[:space:]]*(export[[:space:]]+)?//' ; } || true
 }
 
 collect_shell() {
   _emit shell "shell:"
 
   local current_shell default_shell shell_ver
-  current_shell="$SHELL"
-  default_shell=$(dscl . -read "/Users/$USER" UserShell 2>/dev/null | awk '{print $2}' || echo "N/A")
-  shell_ver=$($SHELL --version 2>&1 | head -1 || echo "N/A")
+  current_shell="${SHELL:-N/A}"
+  default_shell=$(dscl . -read "/Users/$USER" UserShell 2>/dev/null | awk '{print $2; exit}' || echo "N/A")
+  shell_ver=$(_probe_version "${SHELL:-bash} --version")
 
   _emit shell "  current: $(_yaml_str "$current_shell")"
-  _emit shell "  default: $(_yaml_str "$default_shell")"
+  _emit shell "  default: $(_yaml_str "$(_na "$default_shell")")"
   _emit shell "  version: $(_yaml_str "$shell_ver")"
 
   # ---------------------------------------------------------------------------
@@ -642,54 +884,50 @@ collect_shell() {
     "$HOME/.hushlogin"
   )
 
+  local f fname size mtime sourced path_mods exports aliases funcs s line
   _emit shell "  init_files:"
   for f in "${init_files[@]}"; do
     [[ -f "$f" ]] || continue
-    local fname size mtime
     fname=$(basename "$f")
     size=$(wc -l < "$f" | xargs)
-    mtime=$(stat -f "%Sm" -t "%Y-%m-%d" "$f" 2>/dev/null || echo "N/A")
+    # BSD stat: GNU coreutils' stat on PATH would read -f as "filesystem"
+    mtime=$("$STAT_BIN" -f "%Sm" -t "%Y-%m-%d" "$f" 2>/dev/null || echo "N/A")
 
     _emit shell "    $fname:"
     _emit shell "      lines: $size"
     _emit shell "      last_modified: $(_yaml_str "$mtime")"
 
     # Sourced files (names/paths only)
-    local sourced
     sourced=$(_extract_sourced_files "$f")
     if [[ -n "$sourced" ]]; then
       _emit shell "      sources:"
-      echo "$sourced" | while read -r s; do
+      while IFS= read -r s; do
         [[ -n "$s" ]] && _emit shell "        - $(_yaml_str "$s")"
-      done
+      done <<< "$sourced"
     fi
 
     # PATH modifications
-    local path_mods
     path_mods=$(_extract_path_mods "$f")
     if [[ -n "$path_mods" ]]; then
       _emit shell "      path_modifications:"
-      echo "$path_mods" | while IFS= read -r line; do
+      while IFS= read -r line; do
         [[ -n "$line" ]] && _emit shell "        - $(_yaml_str "$line")"
-      done
+      done <<< "$path_mods"
     fi
 
     # Exported var names (secrets filtered out)
-    local exports
     exports=$(_extract_exports "$f")
     if [[ -n "$exports" ]]; then
       _emit shell "      exported_vars: $(_yaml_str "$exports")"
     fi
 
     # Alias names (names only, not their values - could expose paths/tokens)
-    local aliases
     aliases=$(_extract_aliases "$f")
     if [[ -n "$aliases" ]]; then
       _emit shell "      alias_names: $(_yaml_str "$aliases")"
     fi
 
     # Function names
-    local funcs
     funcs=$(_extract_functions "$f")
     if [[ -n "$funcs" ]]; then
       _emit shell "      function_names: $(_yaml_str "$funcs")"
@@ -706,19 +944,22 @@ collect_shell() {
   _emit shell "  ps1_raw: $(_yaml_str "$ps1_val")"
 
   # PATH - deduplicated, home dir masked, in load order (not sorted)
+  local p
   _emit shell "  path_entries:"
-  echo "$PATH" | tr ':' '\n' | awk '!seen[$0]++' | sed "s|$HOME|~|g" | while read -r p; do
+  while IFS= read -r p; do
+    [[ -n "$p" ]] || continue
     _emit shell "    - $(_yaml_str "$p")"
-  done
+  done < <(echo "$PATH" | tr ':' '\n' | awk '!seen[$0]++' | sed "s|$HOME|~|g" || true)
 
   # Safe env vars
+  local var val
   _emit shell "  env_vars:"
   local safe_vars=(LANG LC_ALL LC_CTYPE TERM TERM_PROGRAM TERM_PROGRAM_VERSION
                    COLORTERM EDITOR VISUAL PAGER LESS HISTSIZE HISTFILESIZE
-                   HISTCONTROL HISTIGNORE BASH_VERSION BASH_VERSINFO
+                   HISTCONTROL HISTIGNORE BASH_VERSION
                    PROMPT_COMMAND MANPATH INFOPATH)
   for var in "${safe_vars[@]}"; do
-    local val="${!var:-}"
+    val="${!var:-}"
     [[ -n "$val" ]] && _emit shell "    $var: $(_yaml_str "$val")"
   done
 
@@ -733,37 +974,41 @@ collect_shell() {
   # Cron jobs (user)
   # ---------------------------------------------------------------------------
   _emit shell "  crontab:"
-  local cron_raw
+  local cron_raw cron_count
   cron_raw=$(crontab -l 2>/dev/null || echo "")
   if [[ -z "$cron_raw" ]]; then
     _emit shell "    empty: true"
   else
-    local cron_count
-    cron_count=$(echo "$cron_raw" | grep -cv '^\s*#' || echo "0")
-    _emit shell "    job_count: $cron_count"
+    cron_count=$(echo "$cron_raw" | grep -cvE '^[[:space:]]*(#|$)' || true)
+    _emit shell "    job_count: ${cron_count:-0}"
     _emit shell "    jobs:"
-    echo "$cron_raw" | grep -v '^\s*#' | grep -v '^\s*$' | while IFS= read -r line; do
+    while IFS= read -r line; do
+      [[ -n "$line" ]] || continue
       # Mask home dir in command part, keep schedule visible
       line=$(echo "$line" | sed "s|$HOME|~|g")
       _emit shell "      - $(_yaml_str "$line")"
-    done
+    done < <(echo "$cron_raw" | grep -vE '^[[:space:]]*(#|$)' || true)
   fi
 
   # System-level cron dirs (names only, no content)
+  local cron_dir entries
   _emit shell "  cron_system_dirs:"
   for cron_dir in /etc/cron.d /etc/cron.daily /etc/cron.hourly /etc/cron.weekly /etc/cron.monthly; do
     [[ -d "$cron_dir" ]] || continue
-    local entries
-    entries=$(ls "$cron_dir" 2>/dev/null | tr '\n' ' ' | xargs)
+    entries=$(ls "$cron_dir" 2>/dev/null | tr '\n' ' ' | xargs || true)
     [[ -n "$entries" ]] && _emit shell "    $cron_dir: $(_yaml_str "$entries")"
   done
 
   # launchd-based scheduled tasks (periodic)
+  local period count
   _emit shell "  launchd_periodic:"
   for period in daily weekly monthly; do
-    local count
-    count=$(ls "/etc/periodic/$period" 2>/dev/null | wc -l | xargs || echo "0")
-    _emit shell "    $period: $count scripts"
+    if [[ -d "/etc/periodic/$period" ]]; then
+      count=$(ls "/etc/periodic/$period" 2>/dev/null | wc -l | xargs || true)
+    else
+      count=0
+    fi
+    _emit shell "    $period: $(_yaml_str "${count:-0} scripts")"
   done
 
   # ---------------------------------------------------------------------------
@@ -773,19 +1018,19 @@ collect_shell() {
 
   if declare -f files_debug_run > /dev/null 2>&1; then
     local debug_output
-    debug_output=$(files_debug_run 2>&1)
+    debug_output=$(files_debug_run 2>&1 || true)
 
     # Extract FILESROOT and FILESBASHD
     local filesroot filesbashd
-    filesroot=$(echo "$debug_output" | grep '\$FILESROOT=' | sed 's/.*\$FILESROOT=//' | xargs | sed "s|$HOME|~|g")
-    filesbashd=$(echo "$debug_output" | grep '\$FILESBASHD=' | sed 's/.*\$FILESBASHD=//' | xargs | sed "s|$HOME|~|g")
+    filesroot=$(echo "$debug_output" | grep '\$FILESROOT=' | sed 's/.*\$FILESROOT=//' | xargs | sed "s|$HOME|~|g" || true)
+    filesbashd=$(echo "$debug_output" | grep '\$FILESBASHD=' | sed 's/.*\$FILESBASHD=//' | xargs | sed "s|$HOME|~|g" || true)
 
     _emit shell "    available: true"
     [[ -n "$filesroot" ]]  && _emit shell "    files_root: $(_yaml_str "$filesroot")"
     [[ -n "$filesbashd" ]] && _emit shell "    files_bashd: $(_yaml_str "$filesbashd")"
 
     # Parse with awk - group scripts by directory, capture inline messages
-    local awk_output
+    local awk_output awk_line
     awk_output=$(echo "$debug_output" | awk -v home="$HOME" '
       /initialization scripts found in / {
         count = $0; gsub(/.*] /, "", count); split(count, c, " "); cnt = c[1]
@@ -801,7 +1046,7 @@ collect_shell() {
         print "SCRIPT:" path
         next
       }
-      /\[[0-9]{2}:[0-9]{2}:[0-9]{2} [^]]+\.sh\]/ {
+      /\[[0-9][0-9]:[0-9][0-9]:[0-9][0-9] [^]]+\.sh\]/ {
         tag = $0; gsub(/.*\[/, "", tag); gsub(/\].*/, "", tag); split(tag, t, " "); tag = t[2]
         if (tag == "run_bash") next
         msg = $0; gsub(/.*\] /, "", msg); gsub(/^[ \t]+|[ \t]+$/, "", msg)
@@ -809,7 +1054,7 @@ collect_shell() {
         print "MSG:" tag ": " msg
         next
       }
-    ')
+    ' || true)
 
     _emit shell "    script_directories:"
     while IFS= read -r awk_line; do
@@ -834,11 +1079,13 @@ collect_shell() {
 collect_resources() {
   _emit resources "resources:"
 
-  # CPU usage snapshot
+  # CPU usage snapshot. top prints "... 53.66% idle" - the final field has no
+  # trailing comma, so match a prefix rather than comparing to "idle,".
   local cpu_idle cpu_used
-  cpu_idle=$(top -l 1 -n 0 2>/dev/null | awk '/CPU usage/{gsub(/%/,""); for(i=1;i<=NF;i++) if($i=="idle,") print $(i-1)}' || echo "N/A")
-  if [[ "$cpu_idle" != "N/A" ]]; then
-    cpu_used=$(echo "100 - $cpu_idle" | bc 2>/dev/null || echo "N/A")
+  cpu_idle=$(top -l 1 -n 0 2>/dev/null \
+    | awk '/CPU usage/{for (i=1;i<=NF;i++) if ($i ~ /^idle/) {v=$(i-1); gsub(/%/,"",v); print v; exit}}' || true)
+  if [[ -n "$cpu_idle" ]]; then
+    cpu_used=$(awk -v idle="$cpu_idle" 'BEGIN{printf "%.1f", 100 - idle}')
   else
     cpu_used="N/A"
   fi
@@ -846,59 +1093,67 @@ collect_resources() {
   _emit resources "    used_percent: $(_yaml_str "$cpu_used")"
 
   # Memory
-  local mem_total mem_used mem_free
+  local mem_total vm_info page_size free_pages wired_pages compressed
+  local mem_free mem_wired mem_compressed
   mem_total=$(sysctl -n hw.memsize 2>/dev/null | awk '{printf "%.1f GB", $1/1073741824}' || echo "N/A")
-  local vm_stat
-  vm_stat=$(vm_stat 2>/dev/null)
-  local page_size free_pages active_pages wired_pages compressed
-  page_size=$(echo "$vm_stat" | awk '/page size/{print $8}' || echo "4096")
-  free_pages=$(echo "$vm_stat" | awk '/Pages free/{gsub(/\./,""); print $3}' || echo "0")
-  active_pages=$(echo "$vm_stat" | awk '/Pages active/{gsub(/\./,""); print $3}' || echo "0")
-  wired_pages=$(echo "$vm_stat" | awk '/Pages wired/{gsub(/\./,""); print $4}' || echo "0")
-  compressed=$(echo "$vm_stat" | awk '/Pages occupied by compressor/{gsub(/\./,""); print $5}' || echo "0")
-  mem_free=$(echo "scale=1; $free_pages * $page_size / 1073741824" | bc 2>/dev/null || echo "N/A")
-  mem_wired=$(echo "scale=1; $wired_pages * $page_size / 1073741824" | bc 2>/dev/null || echo "N/A")
-  mem_compressed=$(echo "scale=1; $compressed * $page_size / 1073741824" | bc 2>/dev/null || echo "N/A")
+  vm_info=$(vm_stat 2>/dev/null || true)
+  page_size=$(echo "$vm_info" | awk '/page size of/{print $8; exit}' || true)
+  page_size=${page_size:-4096}
+  free_pages=$(echo "$vm_info" | awk '/Pages free/{gsub(/\./,"",$3); print $3; exit}' || true)
+  wired_pages=$(echo "$vm_info" | awk '/Pages wired/{gsub(/\./,"",$4); print $4; exit}' || true)
+  compressed=$(echo "$vm_info" | awk '/Pages occupied by compressor/{gsub(/\./,"",$5); print $5; exit}' || true)
+  _gb() { awk -v p="${1:-0}" -v s="$page_size" 'BEGIN{printf "%.2f GB", (p * s) / 1073741824}'; }
+  mem_free=$(_gb "$free_pages")
+  mem_wired=$(_gb "$wired_pages")
+  mem_compressed=$(_gb "$compressed")
   _emit resources "  memory:"
   _emit resources "    total: $(_yaml_str "$mem_total")"
-  _emit resources "    free_gb: $(_yaml_str "${mem_free} GB")"
-  _emit resources "    wired_gb: $(_yaml_str "${mem_wired} GB")"
-  _emit resources "    compressed_gb: $(_yaml_str "${mem_compressed} GB")"
+  _emit resources "    free_gb: $(_yaml_str "$mem_free")"
+  _emit resources "    wired_gb: $(_yaml_str "$mem_wired")"
+  _emit resources "    compressed_gb: $(_yaml_str "$mem_compressed")"
 
   # Swap
   local swap_info
   swap_info=$(sysctl -n vm.swapusage 2>/dev/null || echo "N/A")
   _emit resources "  swap: $(_yaml_str "$swap_info")"
 
-  # Top 10 processes by CPU
+  # Top 10 processes by CPU. `ps -Ao <col>=` suppresses the header, so there
+  # is no header row to survive the sort and land in the middle of the list.
+  local pct cmd cmd_name
   _emit resources "  top_processes_by_cpu:"
-  ps aux 2>/dev/null | sort -rk3 | awk 'NR>1 && NR<=11 {print $3, $11}' | while read -r cpu cmd; do
+  while read -r pct cmd; do
+    [[ -n "$pct" ]] || continue
     cmd_name=$(basename "$cmd")
     _emit resources "    - process: $(_yaml_str "$cmd_name")"
-    _emit resources "      cpu_percent: $(_yaml_str "$cpu")"
-  done
+    _emit resources "      cpu_percent: $(_yaml_str "$pct")"
+  done < <(ps -Ao pcpu=,comm= 2>/dev/null | sort -rn | head -10 || true)
 
   # Top 10 processes by RAM
   _emit resources "  top_processes_by_ram:"
-  ps aux 2>/dev/null | sort -rk4 | awk 'NR>1 && NR<=11 {print $4, $11}' | while read -r mem cmd; do
+  while read -r pct cmd; do
+    [[ -n "$pct" ]] || continue
     cmd_name=$(basename "$cmd")
     _emit resources "    - process: $(_yaml_str "$cmd_name")"
-    _emit resources "      mem_percent: $(_yaml_str "$mem")"
-  done
+    _emit resources "      mem_percent: $(_yaml_str "$pct")"
+  done < <(ps -Ao pmem=,comm= 2>/dev/null | sort -rn | head -10 || true)
 
-  # Thermal state
+  # Thermal state - absent entirely on machines that never throttled
   local thermal
-  thermal=$(pmset -g therm 2>/dev/null | awk -F'= ' '/CPU_Speed_Limit/{print $2}' || echo "N/A")
+  thermal=$(pmset -g therm 2>/dev/null | awk -F'= ' '/CPU_Speed_Limit/{print $2; exit}' || true)
   _emit resources "  thermal:"
-  _emit resources "    cpu_speed_limit_percent: $(_yaml_str "$thermal")"
+  _emit resources "    cpu_speed_limit_percent: $(_yaml_str "$(_na "$thermal")")"
 
-  # Power assertions (what's preventing sleep)
+  # Power assertions (what's preventing sleep). Only the summary block at the
+  # top of `pmset -g assertions` is "<name> <count>"; the per-process lines
+  # below it start with "pid NNNN(name):" and must not be parsed as counts.
+  local type count
   _emit resources "  power_assertions:"
-  pmset -g assertions 2>/dev/null | grep -E 'PreventUserIdleSystemSleep|PreventUserIdleDisplaySleep' | \
-    awk '{print $1, $2}' | while read -r type count; do
-      _emit resources "    - type: $(_yaml_str "$type")"
-      _emit resources "      count: $count"
-    done
+  while read -r type count; do
+    [[ -n "$type" ]] || continue
+    _emit resources "    - type: $(_yaml_str "$type")"
+    _emit resources "      count: $count"
+  done < <(pmset -g assertions 2>/dev/null \
+    | awk '$1 ~ /^(PreventUserIdleSystemSleep|PreventUserIdleDisplaySleep)$/ && NF == 2 && $2 ~ /^[0-9]+$/ {print $1, $2}' || true)
 }
 
 # ---------------------------------------------------------------------------
@@ -910,6 +1165,11 @@ ALL_SECTIONS=(hardware os storage network devices apps web_apps services startup
 # Main: collect and output
 # ---------------------------------------------------------------------------
 main() {
+  if [[ "${LIST_SECTIONS:-false}" == true ]]; then
+    printf '%s\n' "${ALL_SECTIONS[@]}"
+    return 0
+  fi
+
   local sections_to_run=()
 
   if [[ -n "$SECTION" ]]; then
@@ -919,12 +1179,14 @@ main() {
   fi
 
   # Run collectors
+  local section fn
   for section in "${sections_to_run[@]}"; do
-    local fn="collect_${section//-/_}"
+    fn="collect_${section//-/_}"
     if declare -f "$fn" > /dev/null; then
       "$fn"
     else
       echo "Unknown section: $section" >&2
+      echo "Known sections: ${ALL_SECTIONS[*]}" >&2
       exit 1
     fi
   done
@@ -932,8 +1194,8 @@ main() {
   # Output
   if $SPLIT_OUTPUT; then
     [[ -z "$FILENAME" ]] && { echo "--split-output requires --filename" >&2; exit 1; }
+    local out_file
     for section in "${sections_to_run[@]}"; do
-      local out_file
       out_file=$(_section_file "$section")
       if [[ -n "${SECTION_CONTENT[$section]+_}" ]]; then
         echo "# sysreport - section: $section" > "$out_file"
@@ -942,9 +1204,9 @@ main() {
       fi
     done
   elif [[ -n "$FILENAME" ]]; then
-    local base
+    local base out_file
     base=$(_base_name "$FILENAME")
-    local out_file="${base}.yaml"
+    out_file="${base}.yaml"
     {
       echo "# sysreport - generated: $(date -u '+%Y-%m-%dT%H:%M:%SZ')"
       for section in "${sections_to_run[@]}"; do
