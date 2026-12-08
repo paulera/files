@@ -1,0 +1,9 @@
+#!/usr/bin/env -S php -d xdebug.mode=off 
+<?php
+    $in = file_get_contents("php://stdin");
+    if ($argc >1 && ($argv[1] == "-d" || $argv[1] == "--decode")) {
+        echo html_entity_decode($in);
+    } else {
+        echo htmlentities($in);
+    }
+?>

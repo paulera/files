@@ -1,0 +1,253 @@
+#!/usr/bin/env bash
+#
+# gitlab_mr_report.sh
+#
+# Reports merge requests (repo, link, dates, per-file and total line churn)
+# for GitLab projects, grouped by repo (Option B):
+#
+#   {
+#     "group/project": [
+#       {
+#         "mr_link": "...", "date_opened": "...", "date_closed": "...",
+#         "files_affected": 2,
+#         "files": [ {"path": "...", "added": 1, "removed": 2, "delta": -1} ],
+#         "totals": { "added": 1, "removed": 2, "delta": -1 }
+#       }
+#     ]
+#   }
+#
+# Requires: curl, jq
+# Env:      GITLAB_TOKEN (required), GITLAB_HOST (optional, default gitlab.com)
+
+set -euo pipefail
+
+: "${GITLAB_TOKEN:?GITLAB_TOKEN environment variable is not set}"
+GITLAB_HOST="${GITLAB_HOST:-https://gitlab.com}"
+
+STATES=()
+REPOS=()
+ALL_VISIBLE=0
+UPDATED_AFTER=""
+UPDATED_BEFORE=""
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") [-o|--open] [-c|--closed] [-m|--merged] [-r|--repo REPO ...] [options]
+
+  -o, --open        include open merge requests
+  -c, --closed      include closed merge requests
+  -m, --merged      include merged merge requests
+                     (if none of -o/-c/-m are given, all three states are included)
+  -r, --repo        project path (group/project) or numeric ID; repeatable.
+                     If omitted, all projects you are a MEMBER of are scanned.
+  -A, --all-visible When no -r is given, scan every project visible to the
+                     token (not just ones you're a member of). On gitlab.com
+                     this can mean scanning a very large number of public
+                     projects — slow. Off by default.
+  --since DATE       only include MRs updated on/after DATE (ISO 8601,
+                     e.g. 2026-01-01), passed through as GitLab's updated_after.
+  --until DATE       only include MRs updated on/before DATE, passed through
+                     as updated_before.
+  -H, --host URL     GitLab host, default: https://gitlab.com
+  -h, --help         show this help
+
+Env:
+  GITLAB_TOKEN   (required) a GitLab personal/project access token
+  GITLAB_HOST    (optional) overridden by -H/--host if both are given
+
+Examples:
+  $(basename "$0") -m -r mygroup/myrepo
+  $(basename "$0") -o -c -r mygroup/repo1 -r mygroup/repo2
+  $(basename "$0") --since 2026-06-01           # all your projects, all states, since June
+  $(basename "$0") -A                            # every visible project (slow, gitlab.com)
+EOF
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -o|--open) STATES+=("opened"); shift ;;
+    -c|--closed) STATES+=("closed"); shift ;;
+    -m|--merged) STATES+=("merged"); shift ;;
+    -r|--repo)
+      [[ $# -ge 2 ]] || { echo "Error: $1 requires an argument" >&2; exit 1; }
+      REPOS+=("$2"); shift 2 ;;
+    -A|--all-visible) ALL_VISIBLE=1; shift ;;
+    --since)
+      [[ $# -ge 2 ]] || { echo "Error: $1 requires an argument" >&2; exit 1; }
+      UPDATED_AFTER="$2"; shift 2 ;;
+    --until)
+      [[ $# -ge 2 ]] || { echo "Error: $1 requires an argument" >&2; exit 1; }
+      UPDATED_BEFORE="$2"; shift 2 ;;
+    -H|--host)
+      [[ $# -ge 2 ]] || { echo "Error: $1 requires an argument" >&2; exit 1; }
+      GITLAB_HOST="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown argument: $1" >&2; usage; exit 1 ;;
+  esac
+done
+
+if [[ ${#STATES[@]} -eq 0 ]]; then
+  STATES=(opened closed merged)
+fi
+
+for bin in curl jq; do
+  command -v "$bin" >/dev/null 2>&1 || { echo "Missing dependency: $bin" >&2; exit 1; }
+done
+
+urlencode() { jq -rn --arg v "$1" '$v|@uri'; }
+
+WORKDIR=$(mktemp -d)
+trap 'rm -rf "$WORKDIR"' EXIT
+
+# Fetch all pages of a GitLab API list endpoint and append each element as
+# one compact JSON line to $2 (a file). Never holds the accumulated result
+# in a shell variable or passes it via argv, so it scales to any size
+# without hitting ARG_MAX or the O(n^2) re-serialization cost that pattern
+# causes.
+api_paginate_append() {
+  local url="$1"
+  local outfile="$2"
+  local sep='?'
+  [[ "$url" == *\?* ]] && sep='&'
+  local page=1
+  while true; do
+    local resp
+    resp=$(curl -sS -H "PRIVATE-TOKEN: ${GITLAB_TOKEN}" "${url}${sep}per_page=100&page=${page}") || {
+      echo "Warning: request failed: $url (page $page)" >&2
+      break
+    }
+    local is_array
+    is_array=$(printf '%s' "$resp" | jq -r 'if type=="array" then "yes" else "no" end' 2>/dev/null || echo no)
+    if [[ "$is_array" != "yes" ]]; then
+      echo "Warning: unexpected response from $url: $(printf '%s' "$resp" | head -c 200)" >&2
+      break
+    fi
+    local count
+    count=$(printf '%s' "$resp" | jq 'length')
+    if [[ "$count" -eq 0 ]]; then break; fi
+    printf '%s' "$resp" | jq -c '.[]' >> "$outfile"
+    if [[ "$count" -lt 100 ]]; then break; fi
+    page=$((page + 1))
+  done
+}
+
+# Count added/removed lines from a unified diff string (skips the
+# "--- a/..." / "+++ b/..." file-header lines so they aren't miscounted).
+diff_stats() {
+  awk '
+    /^\+\+\+/ { next }
+    /^---/    { next }
+    /^\+/     { a++ }
+    /^-/      { r++ }
+    END       { printf "%d %d", a+0, r+0 }
+  '
+}
+
+echo "Resolving projects..." >&2
+
+PROJECTS_FILE="${WORKDIR}/projects.jsonl"
+: > "$PROJECTS_FILE"
+
+if [[ ${#REPOS[@]} -gt 0 ]]; then
+  for repo in "${REPOS[@]}"; do
+    enc=$(urlencode "$repo")
+    proj=$(curl -sS -H "PRIVATE-TOKEN: ${GITLAB_TOKEN}" "${GITLAB_HOST}/api/v4/projects/${enc}")
+    ok=$(printf '%s' "$proj" | jq -r 'has("id")' 2>/dev/null || echo false)
+    if [[ "$ok" != "true" ]]; then
+      echo "Warning: could not resolve project '$repo', skipping" >&2
+      continue
+    fi
+    printf '%s' "$proj" | jq -c '.' >> "$PROJECTS_FILE"
+  done
+else
+  if [[ "$ALL_VISIBLE" -eq 1 ]]; then
+    echo "Scanning ALL projects visible to the token (not just yours) — this can be slow." >&2
+    api_paginate_append "${GITLAB_HOST}/api/v4/projects?simple=true&archived=false" "$PROJECTS_FILE"
+  else
+    api_paginate_append "${GITLAB_HOST}/api/v4/projects?simple=true&archived=false&membership=true" "$PROJECTS_FILE"
+  fi
+fi
+
+NUM_PROJECTS=$(wc -l < "$PROJECTS_FILE" | tr -d ' ')
+echo "Found ${NUM_PROJECTS} project(s) to scan." >&2
+
+RESULTS_FILE="${WORKDIR}/results.jsonl"
+: > "$RESULTS_FILE"
+
+date_qs=""
+[[ -n "$UPDATED_AFTER" ]] && date_qs+="&updated_after=$(urlencode "$UPDATED_AFTER")"
+[[ -n "$UPDATED_BEFORE" ]] && date_qs+="&updated_before=$(urlencode "$UPDATED_BEFORE")"
+
+while IFS= read -r project; do
+  proj_id=$(printf '%s' "$project" | jq -r '.id')
+  proj_path=$(printf '%s' "$project" | jq -r '.path_with_namespace')
+
+  for state in "${STATES[@]}"; do
+    echo "Scanning ${proj_path} [${state}]..." >&2
+    mrs_file="${WORKDIR}/mrs_${proj_id}_${state}.jsonl"
+    : > "$mrs_file"
+    api_paginate_append "${GITLAB_HOST}/api/v4/projects/${proj_id}/merge_requests?state=${state}&scope=all${date_qs}" "$mrs_file"
+    [[ ! -s "$mrs_file" ]] && continue
+
+    while IFS= read -r mr; do
+      iid=$(printf '%s' "$mr" | jq -r '.iid')
+      web_url=$(printf '%s' "$mr" | jq -r '.web_url')
+      created_at=$(printf '%s' "$mr" | jq -r '.created_at')
+      closed_at=$(printf '%s' "$mr" | jq -r '.closed_at // .merged_at // "null"')
+
+      diffs_file="${WORKDIR}/diffs_${proj_id}_${iid}.jsonl"
+      : > "$diffs_file"
+      api_paginate_append "${GITLAB_HOST}/api/v4/projects/${proj_id}/merge_requests/${iid}/diffs" "$diffs_file"
+
+      files_file="${WORKDIR}/files_${proj_id}_${iid}.jsonl"
+      : > "$files_file"
+      total_added=0
+      total_removed=0
+
+      if [[ -s "$diffs_file" ]]; then
+        while IFS= read -r file_diff; do
+          path=$(printf '%s' "$file_diff" | jq -r '.new_path // .old_path')
+          diff_text=$(printf '%s' "$file_diff" | jq -r '.diff // ""')
+          read -r added removed <<< "$(printf '%s' "$diff_text" | diff_stats)"
+          delta=$((added - removed))
+          total_added=$((total_added + added))
+          total_removed=$((total_removed + removed))
+          jq -c -n --arg path "$path" --argjson added "$added" --argjson removed "$removed" --argjson delta "$delta" \
+            '{path: $path, added: $added, removed: $removed, delta: $delta}' >> "$files_file"
+        done < "$diffs_file"
+      fi
+
+      total_delta=$((total_added - total_removed))
+      files_affected=$(wc -l < "$files_file" | tr -d ' ')
+
+      jq -c -n \
+        --arg repo "$proj_path" \
+        --arg mr_link "$web_url" \
+        --arg date_opened "$created_at" \
+        --arg date_closed "$closed_at" \
+        --argjson files_affected "$files_affected" \
+        --slurpfile files "$files_file" \
+        --argjson added "$total_added" \
+        --argjson removed "$total_removed" \
+        --argjson delta "$total_delta" \
+        '{
+          repo: $repo,
+          mr_link: $mr_link,
+          date_opened: $date_opened,
+          date_closed: (if $date_closed == "null" then null else $date_closed end),
+          files_affected: $files_affected,
+          files: $files,
+          totals: { added: $added, removed: $removed, delta: $delta }
+        }' >> "$RESULTS_FILE"
+
+      rm -f "$diffs_file" "$files_file"
+    done < "$mrs_file"
+    rm -f "$mrs_file"
+  done
+done < "$PROJECTS_FILE"
+
+jq -s '
+  group_by(.repo)
+  | map({ (.[0].repo): map(del(.repo)) })
+  | add // {}
+' "$RESULTS_FILE"

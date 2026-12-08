@@ -43,10 +43,14 @@ for option in $@; do
     else
         file="${files[option - 1]}"
     fi
+    printf '\e[1;37;44m---[ %s ]---\e[0m\n\n' "$file"
     git "${git_opts[@]}" diff "${diff_opts[@]}" HEAD -- "$file" |
-        GIT_CONFIG_COUNT=2 \
+        awk '/@@/{p=1} p' |
+        GIT_CONFIG_COUNT=4 \
         GIT_CONFIG_KEY_0=color.diff-highlight.oldHighlight GIT_CONFIG_VALUE_0="brightwhite 52" \
         GIT_CONFIG_KEY_1=color.diff-highlight.newHighlight GIT_CONFIG_VALUE_1="brightwhite 22" \
+        GIT_CONFIG_KEY_2=color.diff-highlight.oldReset GIT_CONFIG_VALUE_2="red bold default" \
+        GIT_CONFIG_KEY_3=color.diff-highlight.newReset GIT_CONFIG_VALUE_3="green bold default" \
         diff-highlight
     echo
 done
